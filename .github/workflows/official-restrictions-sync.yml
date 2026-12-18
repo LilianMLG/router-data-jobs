@@ -1,0 +1,80 @@
+name: Official restrictions sync
+
+# Runs from the public repo router-data-jobs, where Actions minutes are free (#1234); the code
+# stays private: the job checks LilianMLG/router_app out with a read-only token.
+
+# Imports the HGV restrictions of the IGN BD TOPO® and of ten open datasets (Licence Ouverte) into
+# public.community_restrictions as `official_import` rows, see tools/official_restrictions/README.md.
+#
+# Manual only, and staging only: prod is out of scope until the import has been checked there.
+# Not an edge function: the BD TOPO read is ~35 WFS pages of 5000 sections at 15-26 s each, and the
+# third-party objects need the BD TOPO sections around them, read tile by tile.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry-run : lecture et rapport seulement, aucune écriture'
+        type: boolean
+        default: true
+      datasets:
+        description: 'Jeux à lancer, séparés par des virgules (vide : tous). Un run en écriture refuse de laisser de côté un jeu déjà en base.'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: official-restrictions-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync staging
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LilianMLG/router_app
+          token: ${{ secrets.ROUTER_APP_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Sync official datasets
+        env:
+          SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          SERVICE_ROLE_KEY: ${{ secrets.STAGING_SERVICE_ROLE_KEY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DATASETS: ${{ inputs.datasets }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SERVICE_ROLE_KEY" ]; then
+            echo "::error title=Secret manquant::staging : URL ou cle service-role vide."
+            exit 1
+          fi
+          flags="--report=/repo/official-restrictions-report.json"
+          if [ "$DRY_RUN" = "true" ]; then flags="--dry-run $flags"; fi
+          if [ -n "$DATASETS" ]; then
+            if ! printf '%s' "$DATASETS" | grep -Eq '^[a-z0-9_]+(,[a-z0-9_]+)*$'; then
+              echo "::error title=Jeux invalides::datasets attend des identifiants séparés par des virgules."
+              exit 1
+            fi
+            flags="$flags --datasets=$DATASETS"
+          fi
+          docker run --rm \
+            -e SUPABASE_URL -e SERVICE_ROLE_KEY \
+            -v "$PWD:/repo" -w /repo \
+            denoland/deno:2.9.6 \
+            run --allow-net --allow-env --allow-write=/repo/official-restrictions-report.json \
+            tools/official_restrictions/sync.ts $flags
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: official-restrictions-report
+          path: official-restrictions-report.json
+          if-no-files-found: ignore
+          retention-days: 7

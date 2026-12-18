@@ -1,0 +1,105 @@
+name: Keep-alive
+
+# Runs from the public repo router-data-jobs, where Actions minutes are free (#1234); the code
+# stays private: the job checks LilianMLG/router_app out with a read-only token.
+
+# #402 — The Supabase free plan pauses a project after 7 days without API activity, and only a
+# manual Restore in Studio brings it back. After 90 days the Restore button is gone with the
+# dedicated infra, including the project's API URL — every env/*.json and secret pointing at it dies.
+# Activity is measured in API/database requests, not dashboard visits, so a periodic curl is enough.
+# Covers prod too: it sits on the same free plan (2 active projects = staging + prod, at the cap)
+# and carries no real traffic before launch, so it faces the exact same 7-day pause.
+# Reuses the *_SUPABASE_URL / *_SUPABASE_ANON_KEY secrets that deploy-staging and deploy-prod set.
+
+on:
+  schedule:
+    # Monday and Thursday: a 3-4 day gap, half the 7-day pause window.
+    # 06:17 UTC, off the hour, where GitHub delays scheduled runs the most.
+    - cron: '17 6 * * 1,4'
+  workflow_dispatch:
+
+# A public repo disables its schedules after 60 days without activity: the keep-schedules job of
+# dialog-refresh.yml re-enables every workflow at each daily run.
+
+# Nothing is checked out and nothing is written back: the token needs no scope at all.
+permissions: {}
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: Ping ${{ matrix.env }}
+    # ubuntu-latest only: a macOS runner bills a multiple of the Linux minutes for the same seconds.
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    strategy:
+      # One environment being down must never skip the ping of the other one.
+      fail-fast: false
+      matrix:
+        include:
+          - env: staging
+            url_secret: STAGING_SUPABASE_URL
+            key_secret: STAGING_SUPABASE_ANON_KEY
+            project_ref: oshwajfycsfcauofhrmk
+          - env: prod
+            url_secret: PROD_SUPABASE_URL
+            key_secret: PROD_SUPABASE_ANON_KEY
+            project_ref: mrlolrpvhgbwpzpmvfrl
+    steps:
+      - name: Ping the REST API
+        env:
+          # Dynamic secret lookup: the matrix carries the secret name, never its value.
+          SUPABASE_URL: ${{ secrets[matrix.url_secret] }}
+          SUPABASE_ANON_KEY: ${{ secrets[matrix.key_secret] }}
+          ENV_NAME: ${{ matrix.env }}
+          PROJECT_REF: ${{ matrix.project_ref }}
+        run: |
+          set -euo pipefail
+
+          # A missing secret is a config bug, not a transient outage: fail loudly.
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error title=Secret manquant::${ENV_NAME}: le secret d'URL ou de cle anon est vide."
+            exit 1
+          fi
+
+          # Deliberately NOT `/rest/v1/`: measured on staging, that root answers 401 identically with
+          # and without the key — an auth rejection that proves nothing about the project behind it.
+          # A 200 on a table query cannot be faked at the edge: PostgREST had to resolve the schema
+          # and query Postgres, which is the activity the pause counter actually watches.
+          # `profiles` on purpose — the oldest table (migration 20260507111809), so it exists in every
+          # environment; `feature_flags` would 404 on prod, still deployed at v0.1.2-prd (2026-06-01).
+          # RLS returns `[]` for the anon role: 2 bytes of egress, no data exposed.
+          endpoint="${SUPABASE_URL%/}/rest/v1/profiles?select=id&limit=1"
+          code=000
+
+          # Three attempts so a single network blip is not read as a paused project.
+          for attempt in 1 2 3; do
+            code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' \
+                      --max-time 20 \
+                      -H "apikey: $SUPABASE_ANON_KEY" \
+                      -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+                      "$endpoint" || true)"
+            if [ -z "$code" ]; then code=000; fi
+            echo "[$ENV_NAME] attempt $attempt/3 -> HTTP $code"
+            if [ "$code" = '200' ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 15
+            fi
+          done
+
+          # Logged to the run summary so a pause is spottable in the Actions history at a glance.
+          echo "Keep-alive \`$ENV_NAME\`: HTTP \`$code\` at $(date -u '+%Y-%m-%d %H:%M UTC')" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$code" = '200' ]; then
+            echo "[$ENV_NAME] answered — inactivity counter rearmed."
+            exit 0
+          fi
+
+          # Never fail on an unexpected code: a failure e-mail on every transient outage gets muted,
+          # and a muted alert is worse than no alert. A warning stays visible without notifying.
+          echo "::warning title=Keep-alive $ENV_NAME::Pas de 200 apres 3 tentatives (HTTP $code) — verifier si le projet est en pause: https://supabase.com/dashboard/project/$PROJECT_REF"
+          exit 0

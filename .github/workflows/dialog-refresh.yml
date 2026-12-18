@@ -1,0 +1,91 @@
+name: DiaLog refresh
+
+# Runs from the public repo router-data-jobs, where Actions minutes are free (#1234); the code
+# stays private: the job checks LilianMLG/router_app out with a read-only token.
+
+# #388 — Daily ingestion of DiaLog (DGITM), the national HGV traffic-restriction database.
+# art. D. 1115-22 code des transports has required it of an HGV routing service since 2023-03-01.
+#
+# Deliberately not an edge function: measured on the live feed, inflating the 100 MB of XML costs
+# 1.40 s of CPU and parsing it 1.18 s, against the 2 s hard limit of the Supabase edge runtime,
+# which answers WORKER_LIMIT. Slicing the source is not an option either — dialog.beta.gouv.fr
+# ignores Range headers. A runner has no CPU ceiling, and the job takes seconds.
+#
+# Source: /api/regulations/datex (the former regulations.xml answers 301 with a deprecation header).
+# Since #1028 the job also fails, after importing, when the decrees read fall more than 5 % short of
+# the count DiaLog publishes on its JSON API (tools/dialog/volume.ts).
+
+on:
+  schedule:
+    # 04:00 UTC, an hour after the weekly ZFE job, and after DiaLog's own daily publication.
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+# A public repo disables its schedules after 60 days without activity: the keep-schedules job of
+# dialog-refresh.yml re-enables every workflow at each daily run.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dialog-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh ${{ matrix.env }}
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    strategy:
+      # One environment failing must not skip the other: this is a legal obligation on both.
+      fail-fast: false
+      matrix:
+        include:
+          - env: staging
+            url_secret: STAGING_SUPABASE_URL
+            key_secret: STAGING_SERVICE_ROLE_KEY
+          # Prod off until #911 is fixed (table missing, failing daily since 2026-10-16):
+          # put this entry back once it is.
+          # - env: prod
+          #   url_secret: PROD_SUPABASE_URL
+          #   key_secret: PROD_SERVICE_ROLE_KEY
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LilianMLG/router_app
+          token: ${{ secrets.ROUTER_APP_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Ingest DiaLog
+        env:
+          # Dynamic secret lookup: the matrix carries the secret name, never its value.
+          SUPABASE_URL: ${{ secrets[matrix.url_secret] }}
+          SERVICE_ROLE_KEY: ${{ secrets[matrix.key_secret] }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SERVICE_ROLE_KEY" ]; then
+            echo "::error title=Secret manquant::${{ matrix.env }} : URL ou cle service-role vide."
+            exit 1
+          fi
+          docker run --rm \
+            -e SUPABASE_URL -e SERVICE_ROLE_KEY \
+            -v "$PWD:/repo" -w /repo \
+            denoland/deno:2.9.6 \
+            run --allow-net --allow-env tools/dialog/refresh.ts
+
+  keep-schedules:
+    name: Keep the schedules alive
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable every workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for wf in dialog-refresh.yml official-restrictions-sync.yml osm-import.yml keepalive.yml; do
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/enable"
+          done

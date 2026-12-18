@@ -1,0 +1,312 @@
+name: OSM import
+
+# Runs from the public repo router-data-jobs, where Actions minutes are free (#1234); the code
+# stays private: the job checks LilianMLG/router_app out with a read-only token.
+
+# Imports the OSM speed limits (#955, osm_speed_limits), low clearances (#960, osm_low_clearances),
+# weight limits (#1033, osm_weight_limits) and fuel station brands (#1057, osm_fuel_stations) of France
+# from the OSM France extract, see tools/osm_import/README.md.
+#
+#   OSM France france.osm.pbf (md5 checked)
+#     → osmium tags-filter (ways carrying the tags) → osmium export GeoJSONSeq, streamed
+#     → tools/osm_import/main.ts (Deno, pinned image) → COPY text (TSV); speed limits simplified
+#       to 3 m, service and residential set aside (defaults of the CLI and of speed_exclude_highway)
+#     → tools/osm_import/load.sh through the pooler: osm_import_begin, then per batch of
+#       batch_rows lines truncate + \copy + size guard + osm_import_batch, then osm_import_finish.
+#       The disk peak is the published table plus one batch (500 MB Free plan).
+#
+# Not an edge function: the extract is several GB, osmium needs a real machine.
+# Monthly to staging, in write mode, low clearances, weight limits and fuel stations. Prod, speed
+# limits and dry-runs by hand (workflow_dispatch).
+
+on:
+  schedule:
+    # 03:00 UTC on the 3rd.
+    - cron: '0 3 3 * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Base visée'
+        type: choice
+        options: [staging, prod]
+        default: staging
+      dry_run:
+        description: 'Dry-run : téléchargement, filtres et TSV seulement, aucune connexion à la base'
+        type: boolean
+        default: true
+      datasets:
+        description: 'Jeux importés'
+        type: choice
+        options: [all, speed_limits, low_clearances, weight_limits, fuel_stations]
+        default: all
+      force:
+        description: 'Publier même si plus de 20 % des lignes publiées disparaissent (p_force)'
+        type: boolean
+        default: false
+      # ⚠️ Same default as SPEED_DEFAULT_EXTRA_EXCLUDED (tools/osm_import/filters.ts), which the CLI
+      # applies when --exclude-highway is absent. Empty: every drivable class is kept.
+      speed_exclude_highway:
+        description: 'Vitesses : classes highway écartées en plus des non carrossables, séparées par des virgules (vide : toutes gardées)'
+        type: string
+        default: 'service,residential'
+      batch_rows:
+        description: 'Lignes par lot de chargement (pic disque : table publiée + un lot)'
+        type: string
+        default: '100000'
+      max_db_mb:
+        description: 'Garde-fou : taille maximale de la base + un lot, en Mo, mesurée avant chaque lot (plan Free : 500)'
+        type: string
+        default: '450'
+
+# A public repo disables its schedules after 60 days without activity: the keep-schedules job of
+# dialog-refresh.yml re-enables every workflow at each daily run.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osm-import-${{ inputs.target || 'staging' }}
+  cancel-in-progress: false
+
+jobs:
+  import:
+    name: OSM import (${{ inputs.target || 'staging' }})
+    # Deliberately not vars.LINUX_RUNNER like the other workflows: the job downloads ~5 GB,
+    # needs sudo apt-get and frees disk the way only a GitHub-hosted runner allows (#966).
+    runs-on: ubuntu-latest
+    # Download ~5 min, each tags-filter ~2 min, export + transform ~5 min, \copy + publish ~10 min.
+    timeout-minutes: 120
+    env:
+      # A scheduled run has no inputs: staging, write mode, low clearances, weight limits and fuel
+      # stations, never forced.
+      # Speed limits (~145 MB) do not fit the 500 MB Free plan of staging (#1054): import them by hand.
+      TARGET: ${{ inputs.target || 'staging' }}
+      DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+      # `scheduled` is reserved to the schedule, it is not a dispatch choice.
+      DATASETS: ${{ github.event_name == 'schedule' && 'scheduled' || inputs.datasets || 'all' }}
+      FORCE: ${{ inputs.force && 'true' || 'false' }}
+      # Not `inputs.x || default`: an explicitly empty input (keep every class) must stay empty.
+      SPEED_EXCLUDE_HIGHWAY: ${{ github.event_name == 'schedule' && 'service,residential' || inputs.speed_exclude_highway }}
+      BATCH_ROWS: ${{ inputs.batch_rows || '100000' }}
+      MAX_DB_MB: ${{ inputs.max_db_mb || '450' }}
+      # Not Geofabrik: it throttles to ~0.7 MB/s, so the 5 GB extract outlasted the job (#1210).
+      SOURCE_URL: https://download.openstreetmap.fr/extracts/europe/france.osm.pbf
+      DENO_IMAGE: denoland/deno:2.9.6
+      WORK: ${{ github.workspace }}/osm-work
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LilianMLG/router_app
+          token: ${{ secrets.ROUTER_APP_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          case "$TARGET" in staging|prod) ;; *)
+            echo "::error title=Cible invalide::target attend staging ou prod, reçu « $TARGET »."; exit 1 ;;
+          esac
+          case "$DATASETS" in
+            all) list='speed_limits low_clearances weight_limits fuel_stations' ;;
+            scheduled) list='low_clearances weight_limits fuel_stations' ;;
+            speed_limits|low_clearances|weight_limits|fuel_stations) list="$DATASETS" ;;
+            *) echo "::error title=Jeux invalides::datasets attend all, speed_limits, low_clearances, weight_limits ou fuel_stations."; exit 1 ;;
+          esac
+          if ! printf '%s' "$MAX_DB_MB" | grep -Eq '^[1-9][0-9]{0,5}$'; then
+            echo "::error title=Seuil invalide::max_db_mb attend un nombre entier de Mo, reçu « $MAX_DB_MB »."
+            exit 1
+          fi
+          if ! printf '%s' "$BATCH_ROWS" | grep -Eq '^[1-9][0-9]{3,6}$'; then
+            echo "::error title=Lot invalide::batch_rows attend un entier de 1000 à 9999999, reçu « $BATCH_ROWS »."
+            exit 1
+          fi
+          if [ -n "$SPEED_EXCLUDE_HIGHWAY" ] && ! printf '%s' "$SPEED_EXCLUDE_HIGHWAY" | grep -Eq '^[a-z_]+(,[a-z_]+)*$'; then
+            echo "::error title=Classes invalides::speed_exclude_highway attend des classes highway séparées par des virgules."
+            exit 1
+          fi
+          echo "DATASET_LIST=$list" >> "$GITHUB_ENV"
+          mkdir -p "$WORK"
+          {
+            echo "## Import OSM : $TARGET"
+            echo
+            echo "- Dry-run : \`$DRY_RUN\` · jeux : \`$list\` · force : \`$FORCE\` · lots : $BATCH_ROWS lignes · seuil : $MAX_DB_MB Mo"
+            echo "- Vitesses : classes écartées en plus \`${SPEED_EXCLUDE_HIGHWAY:-aucune}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Checked before the long download: a write run without its secret fails in seconds.
+      - name: Check database secret
+        if: env.DRY_RUN != 'true'
+        env:
+          STAGING_DB_PASSWORD: ${{ secrets.STAGING_DB_PASSWORD }}
+          PROD_DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET" = prod ]; then secret_name=PROD_DB_PASSWORD; pass="$PROD_DB_PASSWORD"
+          else secret_name=STAGING_DB_PASSWORD; pass="$STAGING_DB_PASSWORD"; fi
+          if [ -z "$pass" ]; then
+            echo "::error title=Secret manquant::$secret_name est vide."
+            exit 1
+          fi
+
+      # Same clean-up as ci.yml: the extract (~5 GB) and its filtered copies need room.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/boost /usr/share/swift /usr/local/julia* \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/go /usr/local/lib/android || true
+          sudo docker image prune --all --force > /dev/null || true
+          df -h /
+
+      - name: Install osmium and pull Deno
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool postgresql-client > /dev/null
+          osmium --version | head -1
+          psql --version
+          # Pulled here so that its progress never lands in the transform's stderr (the counters).
+          docker pull -q "$DENO_IMAGE"
+
+      - name: Download the OSM extract
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          # The .md5 first: if a new extract is published in between, the check fails loudly
+          # instead of importing a file nobody verified.
+          curl -fsSL --retry 3 --retry-delay 30 -o france-latest.osm.pbf.md5 "$SOURCE_URL.md5"
+          # Under 5 MB/s for 2 min: abort and retry rather than crawl until the job timeout.
+          curl -fSL --retry 3 --retry-delay 30 --speed-limit 5000000 --speed-time 120 \
+            --no-progress-meter -o france-latest.osm.pbf "$SOURCE_URL"
+          # The .md5 names the mirror's file: check its hash against the local name.
+          if ! printf '%s  france-latest.osm.pbf\n' "$(cut -d' ' -f1 france-latest.osm.pbf.md5)" | md5sum -c; then
+            echo "::error title=md5 invalide::L'extrait ne correspond pas à son .md5 (publication en cours ?). Relancer plus tard."
+            exit 1
+          fi
+          ls -lh france-latest.osm.pbf
+
+      - name: Read the extract timestamp
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          ts="$(osmium fileinfo -g header.option.osmosis_replication_timestamp france-latest.osm.pbf || true)"
+          if [ -z "$ts" ]; then
+            echo "Pas d'horodatage de réplication dans l'en-tête : lecture du dernier objet (fichier entier)."
+            ts="$(osmium fileinfo -e -g data.timestamp.last france-latest.osm.pbf)"
+          fi
+          if ! printf '%s' "$ts" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'; then
+            echo "::error title=Horodatage illisible::osmium fileinfo a rendu « $ts »."
+            exit 1
+          fi
+          echo "OSM_TIMESTAMP=$ts" >> "$GITHUB_ENV"
+          echo "- Extrait : $SOURCE_URL, données au **$ts**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Filter, export and transform
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          for ds in $DATASET_LIST; do
+            # Ways as LineStrings, closed ones included, unless the dataset says otherwise.
+            config=export-config.json
+            geometry=linestring
+            case "$ds" in
+              speed_limits)
+                filters=(w/maxspeed w/maxspeed:forward w/maxspeed:backward w/maxspeed:hgv w/maxspeed:hgv:forward w/maxspeed:hgv:backward)
+                # Always passed, even empty (= keep every class): the input carries the default.
+                # --simplify-m is left to the CLI default (3 m).
+                opts=("--exclude-highway=$SPEED_EXCLUDE_HIGHWAY") ;;
+              low_clearances)
+                filters=(w/maxheight w/maxheight:physical)
+                opts=() ;;
+              weight_limits)
+                filters=(w/maxweight w/maxweightrating)
+                opts=() ;;
+              fuel_stations)
+                # Nodes and closed ways (their area), one point each.
+                filters=(nw/amenity=fuel)
+                config=export-config-points.json
+                geometry=point,polygon
+                opts=() ;;
+            esac
+            echo "::group::$ds"
+            # The nodes of the ways come along: the geometry is complete.
+            osmium tags-filter france-latest.osm.pbf "${filters[@]}" --overwrite -o "$ds.osm.pbf"
+            ls -lh "$ds.osm.pbf"
+            osmium export "$ds.osm.pbf" -c "$GITHUB_WORKSPACE/tools/osm_import/$config" \
+                --geometry-types="$geometry" -f geojsonseq -o - \
+              | docker run -i --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$DENO_IMAGE" \
+                  run --no-lock tools/osm_import/main.ts --dataset="$ds" "${opts[@]}" \
+              > "$ds.tsv" 2> "$ds.stats.json" || { cat "$ds.stats.json" >&2; exit 1; }
+            cat "$ds.stats.json"
+            ls -lh "$ds.tsv"
+            rm -f "$ds.osm.pbf"
+            echo "::endgroup::"
+            # The counters are the last stderr line (one JSON object).
+            tail -n 1 "$ds.stats.json" | jq -r --arg ds "$ds" --arg bytes "$(stat -c %s "$ds.tsv")" '
+              "\n### \($ds) : transformation\n\n" +
+              "Classes écartées en plus : `\(.exclude_highway | join(",") | if . == "" then "aucune" else . end)`" +
+              " · simplification : \(.simplify_m) m\n\n" +
+              "| Lus | Gardés | TSV |\n|---:|---:|---:|\n" +
+              "| \(.read) | \(.kept) | \(($bytes | tonumber) / 1048576 | floor) Mo |\n\n" +
+              "| Écartés, motif | Ways |\n|---|---:|\n" +
+              ([.skipped | to_entries[] | "| `\(.key)` | \(.value) |"] | join("\n"))
+            ' >> "$GITHUB_STEP_SUMMARY"
+          done
+          rm -f france-latest.osm.pbf
+
+      - name: Load and publish
+        if: env.DRY_RUN != 'true'
+        env:
+          STAGING_DB_PASSWORD: ${{ secrets.STAGING_DB_PASSWORD }}
+          PROD_DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
+          # The pooler, not the direct connection: db.{ref}.supabase.co has no A record, only IPv6,
+          # and GitHub runners are IPv4 only (see deploy-staging.yml). Both refs are on this host.
+          DB_POOLER_HOST: aws-0-eu-west-1.pooler.supabase.com
+          PGCONNECT_TIMEOUT: '30'
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          if [ "$TARGET" = prod ]; then project_ref=mrlolrpvhgbwpzpmvfrl; pass="$PROD_DB_PASSWORD"
+          else project_ref=oshwajfycsfcauofhrmk; pass="$STAGING_DB_PASSWORD"; fi
+          if [ -z "$pass" ]; then echo "::error title=Secret manquant::mot de passe de la base $TARGET vide."; exit 1; fi
+          # Percent-encoded for the URL; the result differs from the stored secret, so GitHub would
+          # not mask it on its own.
+          pass_enc="$(printf '%s' "$pass" | jq -sRr @uri)"
+          echo "::add-mask::$pass_enc"
+          export DB_URL="postgresql://postgres.${project_ref}:${pass_enc}@${DB_POOLER_HOST}:5432/postgres?sslmode=require"
+
+          # begin, batches of BATCH_ROWS lines (truncate + \copy + size guard + osm_import_batch),
+          # finish: see tools/osm_import/load.sh. It reads FORCE, BATCH_ROWS, MAX_DB_MB,
+          # OSM_TIMESTAMP, SOURCE_URL and GITHUB_STEP_SUMMARY from the environment.
+          for ds in $DATASET_LIST; do
+            echo "::group::$ds : chargement et publication"
+            bash "$GITHUB_WORKSPACE/tools/osm_import/load.sh" "$ds" "$WORK/$ds.tsv"
+            echo "::endgroup::"
+          done
+
+          db() { psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 "$@"; }
+          {
+            echo
+            echo "### Tailles après publication"
+            echo
+            echo "| Relation | Taille |"
+            echo "|---|---:|"
+            db -At -F '|' -c "
+              select 'public.' || c, pg_size_pretty(pg_total_relation_size(('public.' || c)::regclass))
+                from unnest(array['osm_speed_limits', 'osm_low_clearances', 'osm_weight_limits', 'osm_fuel_stations']) c
+              union all
+              select 'base (pg_database_size)', pg_size_pretty(pg_database_size(current_database()))" \
+              | sed 's/^/| /; s/|/ | /2; s/$/ |/'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload counters
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: osm-import-stats-${{ inputs.target || 'staging' }}
+          path: osm-work/*.stats.json
+          if-no-files-found: ignore
+          retention-days: 7
