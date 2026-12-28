@@ -4,7 +4,8 @@ name: OSM import
 # stays private: the job checks LilianMLG/router_app out with a read-only token.
 
 # Imports the OSM speed limits (#955, osm_speed_limits), low clearances (#960, osm_low_clearances),
-# weight limits (#1033, osm_weight_limits) and fuel station brands (#1057, osm_fuel_stations) of France
+# weight limits (#1033, osm_weight_limits), fuel station brands (#1057, osm_fuel_stations) and the
+# motorways and trunk roads (#1299, osm_major_roads) of France
 # from the OSM France extract, see tools/osm_import/README.md.
 #
 #   OSM France france.osm.pbf (md5 checked)
@@ -16,7 +17,7 @@ name: OSM import
 #       The disk peak is the published table plus one batch (500 MB Free plan).
 #
 # Not an edge function: the extract is several GB, osmium needs a real machine.
-# Monthly to staging, in write mode, low clearances, weight limits and fuel stations. Prod, speed
+# Monthly to staging, in write mode, low clearances, weight limits, fuel stations and major roads. Prod, speed
 # limits and dry-runs by hand (workflow_dispatch).
 
 on:
@@ -37,7 +38,7 @@ on:
       datasets:
         description: 'Jeux importés'
         type: choice
-        options: [all, speed_limits, low_clearances, weight_limits, fuel_stations]
+        options: [all, speed_limits, low_clearances, weight_limits, fuel_stations, major_roads]
         default: all
       force:
         description: 'Publier même si plus de 20 % des lignes publiées disparaissent (p_force)'
@@ -77,8 +78,8 @@ jobs:
     # Download ~5 min, each tags-filter ~2 min, export + transform ~5 min, \copy + publish ~10 min.
     timeout-minutes: 120
     env:
-      # A scheduled run has no inputs: staging, write mode, low clearances, weight limits and fuel
-      # stations, never forced.
+      # A scheduled run has no inputs: staging, write mode, low clearances, weight limits, fuel
+      # stations and major roads, never forced.
       # Speed limits (~145 MB) do not fit the 500 MB Free plan of staging (#1054): import them by hand.
       TARGET: ${{ inputs.target || 'staging' }}
       DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
@@ -108,10 +109,10 @@ jobs:
             echo "::error title=Cible invalide::target attend staging ou prod, reçu « $TARGET »."; exit 1 ;;
           esac
           case "$DATASETS" in
-            all) list='speed_limits low_clearances weight_limits fuel_stations' ;;
-            scheduled) list='low_clearances weight_limits fuel_stations' ;;
-            speed_limits|low_clearances|weight_limits|fuel_stations) list="$DATASETS" ;;
-            *) echo "::error title=Jeux invalides::datasets attend all, speed_limits, low_clearances, weight_limits ou fuel_stations."; exit 1 ;;
+            all) list='speed_limits low_clearances weight_limits fuel_stations major_roads' ;;
+            scheduled) list='low_clearances weight_limits fuel_stations major_roads' ;;
+            speed_limits|low_clearances|weight_limits|fuel_stations|major_roads) list="$DATASETS" ;;
+            *) echo "::error title=Jeux invalides::datasets attend all, speed_limits, low_clearances, weight_limits, fuel_stations ou major_roads."; exit 1 ;;
           esac
           if ! printf '%s' "$MAX_DB_MB" | grep -Eq '^[1-9][0-9]{0,5}$'; then
             echo "::error title=Seuil invalide::max_db_mb attend un nombre entier de Mo, reçu « $MAX_DB_MB »."
@@ -224,6 +225,10 @@ jobs:
               weight_limits)
                 filters=(w/maxweight w/maxweightrating)
                 opts=() ;;
+              major_roads)
+                # Motorways and trunk roads (#1299), which side a rest area is on; simplified to 3 m by the CLI.
+                filters=(w/highway=motorway,trunk)
+                opts=() ;;
               fuel_stations)
                 # Nodes and closed ways (their area), one point each.
                 filters=(nw/amenity=fuel)
@@ -296,7 +301,7 @@ jobs:
             echo "|---|---:|"
             db -At -F '|' -c "
               select 'public.' || c, pg_size_pretty(pg_total_relation_size(('public.' || c)::regclass))
-                from unnest(array['osm_speed_limits', 'osm_low_clearances', 'osm_weight_limits', 'osm_fuel_stations']) c
+                from unnest(array['osm_speed_limits', 'osm_low_clearances', 'osm_weight_limits', 'osm_fuel_stations', 'osm_major_roads']) c
               union all
               select 'base (pg_database_size)', pg_size_pretty(pg_database_size(current_database()))" \
               | sed 's/^/| /; s/|/ | /2; s/$/ |/'
