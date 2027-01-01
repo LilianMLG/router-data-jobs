@@ -6,7 +6,7 @@ name: Official restrictions sync
 # Imports the HGV restrictions of the IGN BD TOPO® and of ten open datasets (Licence Ouverte) into
 # public.community_restrictions as `official_import` rows, see tools/official_restrictions/README.md.
 #
-# Manual only, and staging only: prod is out of scope until the import has been checked there.
+# Manual only, and prod only (router_app#1324): the base the drivers use.
 # Not an edge function: the BD TOPO read is ~35 WFS pages of 5000 sections at 15-26 s each, and the
 # third-party objects need the BD TOPO sections around them, read tile by tile.
 
@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync staging
+    name: Sync prod
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 90
     steps:
@@ -44,14 +44,14 @@ jobs:
 
       - name: Sync official datasets
         env:
-          SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
-          SERVICE_ROLE_KEY: ${{ secrets.STAGING_SERVICE_ROLE_KEY }}
+          SUPABASE_URL: ${{ secrets.PROD_SUPABASE_URL }}
+          SERVICE_ROLE_KEY: ${{ secrets.PROD_SERVICE_ROLE_KEY }}
           DRY_RUN: ${{ inputs.dry_run }}
           DATASETS: ${{ inputs.datasets }}
         run: |
           set -euo pipefail
           if [ -z "$SUPABASE_URL" ] || [ -z "$SERVICE_ROLE_KEY" ]; then
-            echo "::error title=Secret manquant::staging : URL ou cle service-role vide."
+            echo "::error title=Secret manquant::prod : URL ou cle service-role vide."
             exit 1
           fi
           flags="--report=/repo/official-restrictions-report.json"

@@ -37,18 +37,13 @@ jobs:
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
-      # One environment failing must not skip the other: this is a legal obligation on both.
+      # Prod only: the legal obligation is on the base the drivers use (router_app#1324).
       fail-fast: false
       matrix:
         include:
-          - env: staging
-            url_secret: STAGING_SUPABASE_URL
-            key_secret: STAGING_SERVICE_ROLE_KEY
-          # Prod off until #911 is fixed (table missing, failing daily since 2026-10-16):
-          # put this entry back once it is.
-          # - env: prod
-          #   url_secret: PROD_SUPABASE_URL
-          #   key_secret: PROD_SERVICE_ROLE_KEY
+          - env: prod
+            url_secret: PROD_SUPABASE_URL
+            key_secret: PROD_SERVICE_ROLE_KEY
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

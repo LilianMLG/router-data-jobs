@@ -17,7 +17,7 @@ name: OSM import
 #       The disk peak is the published table plus one batch (500 MB Free plan).
 #
 # Not an edge function: the extract is several GB, osmium needs a real machine.
-# Monthly to staging, in write mode, low clearances, weight limits, fuel stations and major roads. Prod, speed
+# Monthly to prod, in write mode, low clearances, weight limits, fuel stations and major roads. Staging, speed
 # limits and dry-runs by hand (workflow_dispatch).
 
 on:
@@ -66,22 +66,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: osm-import-${{ inputs.target || 'staging' }}
+  group: osm-import-${{ inputs.target || 'prod' }}
   cancel-in-progress: false
 
 jobs:
   import:
-    name: OSM import (${{ inputs.target || 'staging' }})
+    name: OSM import (${{ inputs.target || 'prod' }})
     # Deliberately not vars.LINUX_RUNNER like the other workflows: the job downloads ~5 GB,
     # needs sudo apt-get and frees disk the way only a GitHub-hosted runner allows (#966).
     runs-on: ubuntu-latest
     # Download ~5 min, each tags-filter ~2 min, export + transform ~5 min, \copy + publish ~10 min.
     timeout-minutes: 120
     env:
-      # A scheduled run has no inputs: staging, write mode, low clearances, weight limits, fuel
+      # A scheduled run has no inputs: prod, write mode, low clearances, weight limits, fuel
       # stations and major roads, never forced.
-      # Speed limits (~145 MB) do not fit the 500 MB Free plan of staging (#1054): import them by hand.
-      TARGET: ${{ inputs.target || 'staging' }}
+      # Speed limits (~145 MB) do not fit a 500 MB Free plan (#1054): import them by hand.
+      TARGET: ${{ inputs.target || 'prod' }}
       DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
       # `scheduled` is reserved to the schedule, it is not a dispatch choice.
       DATASETS: ${{ github.event_name == 'schedule' && 'scheduled' || inputs.datasets || 'all' }}
@@ -274,8 +274,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$WORK"
-          if [ "$TARGET" = prod ]; then project_ref=mrlolrpvhgbwpzpmvfrl; pass="$PROD_DB_PASSWORD"
-          else project_ref=oshwajfycsfcauofhrmk; pass="$STAGING_DB_PASSWORD"; fi
+          if [ "$TARGET" = prod ]; then project_ref=oshwajfycsfcauofhrmk; pass="$PROD_DB_PASSWORD"
+          else project_ref=mrlolrpvhgbwpzpmvfrl; pass="$STAGING_DB_PASSWORD"; fi
           if [ -z "$pass" ]; then echo "::error title=Secret manquant::mot de passe de la base $TARGET vide."; exit 1; fi
           # Percent-encoded for the URL; the result differs from the stored secret, so GitHub would
           # not mask it on its own.
@@ -311,7 +311,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: osm-import-stats-${{ inputs.target || 'staging' }}
+          name: osm-import-stats-${{ inputs.target || 'prod' }}
           path: osm-work/*.stats.json
           if-no-files-found: ignore
           retention-days: 7

@@ -42,11 +42,11 @@ jobs:
           - env: staging
             url_secret: STAGING_SUPABASE_URL
             key_secret: STAGING_SUPABASE_ANON_KEY
-            project_ref: oshwajfycsfcauofhrmk
+            project_ref: mrlolrpvhgbwpzpmvfrl
           - env: prod
             url_secret: PROD_SUPABASE_URL
             key_secret: PROD_SUPABASE_ANON_KEY
-            project_ref: mrlolrpvhgbwpzpmvfrl
+            project_ref: oshwajfycsfcauofhrmk
     steps:
       - name: Ping the REST API
         env:
@@ -69,7 +69,7 @@ jobs:
           # A 200 on a table query cannot be faked at the edge: PostgREST had to resolve the schema
           # and query Postgres, which is the activity the pause counter actually watches.
           # `profiles` on purpose — the oldest table (migration 20260507111809), so it exists in every
-          # environment; `feature_flags` would 404 on prod, still deployed at v0.1.2-prd (2026-06-01).
+          # environment; `feature_flags` would 404 on a staging still at v0.1.2 (2026-06-01).
           # RLS returns `[]` for the anon role: 2 bytes of egress, no data exposed.
           endpoint="${SUPABASE_URL%/}/rest/v1/profiles?select=id&limit=1"
           code=000
